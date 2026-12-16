@@ -38,9 +38,11 @@ func EraseWithConnection(conn *Connection, device ios.DeviceEntry) error {
 	golog.Debug("got cloud config", "module", logModule, "udid", device.Properties.SerialNumber, "config", config)
 
 	golog.Debug("send erase request", "module", logModule, "udid", device.Properties.SerialNumber)
+	// DESK-5256: PreserveDataPlan true makes the device keep its eSIM through the
+	// erase. Send false explicitly, as libimobiledevice does, so the eSIM is wiped.
 	eraseRequest := map[string]interface{}{
 		"RequestType":      "EraseDevice",
-		"PreserveDataPlan": 1,
+		"PreserveDataPlan": false,
 	}
 	_, err = check(conn.sendAndReceive(eraseRequest))
 	if err != nil && err != io.EOF {
