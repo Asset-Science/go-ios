@@ -73,3 +73,49 @@ func TestManagerSurfacesOpenFailures(t *testing.T) {
 	_, ok := m.Status("A")
 	assert.False(t, ok)
 }
+
+// DESK-5498: refusals are counted per phone across re-shares and handed over (and cleared) at Stop.
+func TestManagerKeepsBlockCountsAcrossReSharesUntilStop(t *testing.T) {
+	gone := errors.New("device gone")
+	var opened atomic.Int32
+	m := newManager(func(string) (DeviceTransport, error) {
+		if opened.Add(1) == 1 {
+			return &closingTransport{fakeTransport: &fakeTransport{in: make(chan []byte), fail: gone}}, nil
+		}
+		return &closingTransport{fakeTransport: &fakeTransport{in: make(chan []byte)}}, nil
+	}, func() netip.AddrPort { return netip.AddrPort{} }, nil)
+	block := NewBlockList([]string{"mesu.apple.com"}, true)
+
+	require.NoError(t, m.StartBlocking("A", block))
+	m.mu.Lock()
+	first := m.links[key("A")]
+	m.mu.Unlock()
+	assert.Same(t, block, first.link.relay.block, "the relay refuses what the station sent")
+	assert.Equal(t, "A", first.link.relay.udid)
+	first.link.relay.counts.add("mesu.apple.com")
+	waitFor(t, func() bool { st, _ := m.Status("A"); return !st.Running })
+
+	require.NoError(t, m.StartBlocking("A", block), "re-shared after the phone rebooted")
+	m.mu.Lock()
+	second := m.links[key("A")]
+	m.mu.Unlock()
+	second.link.relay.counts.add("mesu.apple.com")
+	second.link.relay.counts.addQUIC()
+
+	st, ok := m.Status("A")
+	require.True(t, ok)
+	assert.Equal(t, []BlockedHost{{"mesu.apple.com", 2}}, st.Blocked, "both links' refusals")
+	assert.Equal(t, 1, st.QUICDropped)
+
+	stopped, report := m.StopReport("A")
+	assert.True(t, stopped)
+	assert.Equal(t, []BlockedHost{{"mesu.apple.com", 2}}, report.Blocked)
+
+	require.NoError(t, m.Start("A"))
+	st, _ = m.Status("A")
+	assert.Empty(t, st.Blocked, "a new share starts its count from zero")
+	assert.Nil(t, func() *BlockList { m.mu.Lock(); defer m.mu.Unlock(); return m.links[key("A")].link.relay.block }(), "Start blocks nothing")
+	stopped, report = m.StopReport("A")
+	assert.True(t, stopped)
+	assert.NotNil(t, report.Blocked, "the report's list is [] in JSON, never null")
+}

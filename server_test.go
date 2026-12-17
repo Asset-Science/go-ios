@@ -12,10 +12,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/danielpaulus/go-ios/ios"
 	"github.com/danielpaulus/go-ios/ios/mcinstall"
+	"github.com/danielpaulus/go-ios/ios/usbnet"
 )
 
 func TestWriteJSONSetsStatusContentTypeAndBody(t *testing.T) {
@@ -231,4 +233,64 @@ func contains(s []string, v string) bool {
 		}
 	}
 	return false
+}
+
+// DESK-5498: the /usbshare/start body carries the names to refuse the phone.
+func TestReadUsbShareBlockList(t *testing.T) {
+	read := func(body string) (*usbnet.BlockList, error) {
+		r := httptest.NewRequest(http.MethodPost, "/usbshare/start?udid=X", strings.NewReader(body))
+		return readUsbShareBlockList(httptest.NewRecorder(), r)
+	}
+
+	b, err := read("")
+	if err != nil || b != nil {
+		t.Errorf("empty body: want no list, got %v %v", b, err)
+	}
+	b, err = read(" \r\n")
+	if err != nil || b != nil {
+		t.Errorf("blank body: want no list, got %v %v", b, err)
+	}
+
+	b, err = read(`{"blockedHosts":["Mesu.Apple.com.","gdmf.apple.com"],"blockQuic":true}`)
+	if err != nil || b == nil {
+		t.Fatalf("valid body: %v", err)
+	}
+	if got := b.Hosts(); len(got) != 2 || got[0] != "mesu.apple.com" || !b.BlocksQUIC() {
+		t.Errorf("valid body parsed as %v quic=%v", got, b.BlocksQUIC())
+	}
+
+	if _, err = read(`{"blockedHosts":`); err == nil {
+		t.Error("bad JSON must be refused")
+	}
+	many := make([]string, usbnet.MaxBlockedHosts+1)
+	for i := range many {
+		many[i] = "h.example"
+	}
+	tooMany, _ := json.Marshal(map[string]interface{}{"blockedHosts": many})
+	if _, err = read(string(tooMany)); err == nil {
+		t.Error("more than MaxBlockedHosts names must be refused")
+	}
+	if _, err = read(`{"blockedHosts":["` + strings.Repeat("a", maxUsbShareStartBody) + `"]}`); err == nil {
+		t.Error("an oversized body must be refused")
+	}
+}
+
+func TestUsbShareStartRefusesABadBodyBeforeOpeningThePhone(t *testing.T) {
+	rec := httptest.NewRecorder()
+	newServeMux().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/usbshare/start?udid=X", strings.NewReader("{")))
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("bad body: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestUsbShareStopReportsWhatWasBlocked(t *testing.T) {
+	rec := httptest.NewRecorder()
+	newServeMux().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/usbshare/stop?udid=never-shared", nil))
+	var got map[string]interface{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if blocked, ok := got["blocked"].([]interface{}); !ok || len(blocked) != 0 || got["quic_dropped"] != float64(0) {
+		t.Errorf("stop reply must carry an empty block report, got %s", rec.Body.String())
+	}
 }
