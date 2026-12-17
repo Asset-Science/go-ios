@@ -354,18 +354,40 @@ type tcpDNSGuard struct {
 	refused func(name string)
 
 	// wmu serialises writes to the phone: the NXDOMAIN answers written from the reading side and
-	// the resolver's replies the other half of pipeTCP writes must not interleave mid-message.
-	wmu sync.Mutex
+	// the resolver's replies the other half of pipeTCP writes must not interleave mid-message, so
+	// the replies are buffered into whole length-framed messages (reply) and each is written whole.
+	// A writer can wait behind a slow phone; nothing holds wmu across a read.
+	wmu   sync.Mutex
+	reply []byte
 
 	in  []byte // bytes read from the phone not yet framed
 	out []byte // framed messages ready to forward
 }
 
-// Write sends to the phone, one whole buffer at a time.
+// Write takes the resolver's replies (pipeTCP's host-to-phone copy, the only caller) and sends
+// each length-framed message to the phone once it is whole. A reply cut off when the resolver
+// closes is never sent: half a message would only confuse the phone.
 func (g *tcpDNSGuard) Write(p []byte) (int, error) {
+	g.reply = append(g.reply, p...)
+	for len(g.reply) >= 2 {
+		n := 2 + (int(g.reply[0])<<8 | int(g.reply[1]))
+		if len(g.reply) < n {
+			break
+		}
+		if err := g.writeMessage(g.reply[:n]); err != nil {
+			return 0, err
+		}
+		g.reply = g.reply[n:]
+	}
+	return len(p), nil
+}
+
+// writeMessage writes one whole length-framed DNS message to the phone.
+func (g *tcpDNSGuard) writeMessage(m []byte) error {
 	g.wmu.Lock()
 	defer g.wmu.Unlock()
-	return g.Conn.Write(p)
+	_, err := g.Conn.Write(m)
+	return err
 }
 
 func (g *tcpDNSGuard) Read(p []byte) (int, error) {
@@ -379,7 +401,7 @@ func (g *tcpDNSGuard) Read(p []byte) (int, error) {
 			g.in = g.in[2+n:]
 			if query, name, blocked := g.block.blockedQuery(msg[2:]); blocked {
 				if b, err := nxdomain(query); err == nil {
-					_, _ = g.Write(append([]byte{byte(len(b) >> 8), byte(len(b))}, b...))
+					_ = g.writeMessage(append([]byte{byte(len(b) >> 8), byte(len(b))}, b...))
 				}
 				g.refused(name)
 				continue

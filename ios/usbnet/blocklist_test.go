@@ -396,3 +396,31 @@ func TestRelayFramesTCPDNSSplitAcrossPhoneWrites(t *testing.T) {
 	assert.Equal(t, dnsmessage.RCodeNameError, resp.RCode)
 	assert.Equal(t, []BlockedHost{{"mesu.apple.com", 1}}, counts.report().Blocked)
 }
+
+func TestTCPDNSGuardNeverSplitsAReplyAroundAnAnswerItWrites(t *testing.T) {
+	phoneEnd, guardEnd := net.Pipe()
+	t.Cleanup(func() { _ = phoneEnd.Close(); _ = guardEnd.Close() })
+	g := &tcpDNSGuard{Conn: guardEnd, block: testBlockList(), refused: func(string) {}}
+
+	frame := func(m []byte) []byte { return append(binary.BigEndian.AppendUint16(nil, uint16(len(m))), m...) }
+	reply := frame(make([]byte, 300))
+	answer := frame([]byte("nxdomain-answer"))
+	got := make(chan []byte, 1)
+	go func() {
+		b, _ := io.ReadAll(phoneEnd)
+		got <- b
+	}()
+
+	// The resolver's reply arrives in two pieces, and an NXDOMAIN answer is written in between.
+	n, err := g.Write(reply[:1])
+	require.NoError(t, err)
+	assert.Equal(t, 1, n)
+	require.NoError(t, g.writeMessage(answer))
+	_, err = g.Write(reply[1:])
+	require.NoError(t, err)
+	_, err = g.Write(frame([]byte("cut"))[:3]) // a reply the resolver never finishes
+	require.NoError(t, err)
+	_ = guardEnd.Close()
+
+	assert.Equal(t, append(append([]byte(nil), answer...), reply...), <-got, "whole messages only, never interleaved")
+}
