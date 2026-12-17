@@ -20,6 +20,11 @@ import (
 //     forwarded (the host's TCP handshake has happened by then; no payload reaches it);
 //   - QUIC: UDP 443 is dropped when BlockQUIC is set, since its server name can't be read, so the
 //     phone falls back to TCP where the TLS check applies.
+//
+// Known limits (each fails open, never closes an allowed flow): a ClientHello split over several
+// TLS records is read from the first only; with Encrypted Client Hello only the outer name is seen;
+// only a DNS message's first question is checked; DNS sent to a resolver other than the gateway,
+// and plain (non-TLS) TCP such as HTTP, are not checked, so DNS is the only barrier there.
 
 const (
 	// MaxBlockedHosts caps the list a station can send.
@@ -57,6 +62,27 @@ func NewBlockList(hosts []string, blockQUIC bool) *BlockList {
 
 func normaliseName(s string) string {
 	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), ".")
+}
+
+// ValidBlockedHost reports whether s, once normalised, is a name the list can match: DNS labels of
+// letters, digits and '-', at most 253 characters. A wildcard, scheme, path or port never matches
+// anything, so a station sending one has made a mistake worth refusing.
+func ValidBlockedHost(s string) bool {
+	h := normaliseName(s)
+	if h == "" || len(h) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(h, ".") {
+		if label == "" || len(label) > 63 {
+			return false
+		}
+		for _, c := range label {
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // Blocks reports whether name is a listed host or a subdomain of one.
@@ -327,8 +353,19 @@ type tcpDNSGuard struct {
 	block   *BlockList
 	refused func(name string)
 
+	// wmu serialises writes to the phone: the NXDOMAIN answers written from the reading side and
+	// the resolver's replies the other half of pipeTCP writes must not interleave mid-message.
+	wmu sync.Mutex
+
 	in  []byte // bytes read from the phone not yet framed
 	out []byte // framed messages ready to forward
+}
+
+// Write sends to the phone, one whole buffer at a time.
+func (g *tcpDNSGuard) Write(p []byte) (int, error) {
+	g.wmu.Lock()
+	defer g.wmu.Unlock()
+	return g.Conn.Write(p)
 }
 
 func (g *tcpDNSGuard) Read(p []byte) (int, error) {
@@ -342,7 +379,7 @@ func (g *tcpDNSGuard) Read(p []byte) (int, error) {
 			g.in = g.in[2+n:]
 			if query, name, blocked := g.block.blockedQuery(msg[2:]); blocked {
 				if b, err := nxdomain(query); err == nil {
-					_, _ = g.Conn.Write(append([]byte{byte(len(b) >> 8), byte(len(b))}, b...))
+					_, _ = g.Write(append([]byte{byte(len(b) >> 8), byte(len(b))}, b...))
 				}
 				g.refused(name)
 				continue

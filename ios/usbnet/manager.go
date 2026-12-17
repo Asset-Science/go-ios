@@ -58,8 +58,9 @@ func key(udid string) string { return strings.ToUpper(strings.ReplaceAll(udid, "
 func (m *Manager) Start(udid string) error { return m.StartBlocking(udid, nil) }
 
 // StartBlocking opens the phone's NCM function and starts sharing, refusing what block lists
-// (DESK-5498; nil blocks nothing). Starting a phone that is already shared is a no-op and keeps
-// its list; a phone whose previous link ended is started afresh, and one being stopped is
+// (DESK-5498; nil blocks nothing). Starting a phone that is already shared keeps its link and
+// swaps in the new list for the flows it opens from now on; a phone whose previous link ended is
+// started afresh, and one being stopped is
 // started again once its old link has closed (never two links on one device). The lock is held
 // while the device is opened, so Status and Stop wait for that.
 func (m *Manager) StartBlocking(udid string, block *BlockList) error {
@@ -74,6 +75,8 @@ func (m *Manager) StartBlocking(udid string, block *BlockList) error {
 		case <-s.done:
 		default:
 			if !s.stopping {
+				s.link.relay.block.Store(block)
+				golog.Info("usbnet block list updated", "module", logModule, "udid", udid, "blocked_hosts", len(block.Hosts()), "quic_blocked", block.BlocksQUIC())
 				return nil
 			}
 			m.mu.Unlock()
@@ -97,7 +100,8 @@ func (m *Manager) StartBlocking(udid string, block *BlockList) error {
 		counts = &blockCounts{}
 		m.counts[key(udid)] = counts
 	}
-	link.relay.udid, link.relay.block, link.relay.counts = udid, block, counts
+	link.relay.udid, link.relay.counts = udid, counts
+	link.relay.block.Store(block)
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &share{cancel: cancel, link: link, done: make(chan struct{})}
 	m.links[key(udid)] = s

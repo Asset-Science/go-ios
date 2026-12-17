@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -50,7 +51,8 @@ func testBlockList() *BlockList {
 
 func blockingRelay(t *testing.T, h *fakeHost, block *BlockList) (*Relay, *blockCounts) {
 	r := newTestRelay(t, h)
-	r.udid, r.block, r.counts = "00008130-001608993C13803A", block, &blockCounts{}
+	r.udid, r.counts = "00008130-001608993C13803A", &blockCounts{}
+	r.block.Store(block)
 	return r, r.counts
 }
 
@@ -317,4 +319,80 @@ func TestRelayDropsQUICWhenAsked(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("QUIC allowed but never dialed")
 	}
+}
+
+func TestValidBlockedHostAcceptsOnlyNamesTheListCanMatch(t *testing.T) {
+	for _, ok := range []string{"mesu.apple.com", "Mesu.Apple.com.", " ls.apple.com ", "cl2.apple.com", "a-b.example"} {
+		assert.True(t, ValidBlockedHost(ok), ok)
+	}
+	for _, bad := range []string{"", ".", "*.apple.com", "https://mesu.apple.com", "mesu.apple.com:443", "mesu.apple.com/x",
+		".apple.com", "a..apple.com", "a b.com", strings.Repeat("a", 64) + ".com", strings.Repeat("a.", 127) + "com"} {
+		assert.False(t, ValidBlockedHost(bad), bad)
+	}
+}
+
+func TestClientHelloServerNameNeverPanicsOnTruncatedOrMutatedHellos(t *testing.T) {
+	hello := clientHello(t, "updates.cdn-apple.com")
+	for n := 0; n <= len(hello); n++ {
+		assert.NotPanics(t, func() { clientHelloServerName(hello[:n]) }, "first %d bytes", n)
+	}
+	name, complete := clientHelloServerName(hello)
+	assert.True(t, complete)
+	assert.Equal(t, "updates.cdn-apple.com", name)
+	for i := range hello {
+		for _, flip := range []byte{0xff, 0x80, 0x01} {
+			m := append([]byte(nil), hello...)
+			m[i] ^= flip
+			assert.NotPanics(t, func() { clientHelloServerName(m) }, "byte %d ^ %#x", i, flip)
+		}
+	}
+}
+
+func TestRelayPassesAHelloThatNeverCompletesThroughAfterTheSniffLimit(t *testing.T) {
+	h := &fakeHost{conns: make(chan net.Conn, 4)}
+	r, counts := blockingRelay(t, h, testBlockList())
+	conn, host := dialPhoneTCP(t, r, h, [4]byte{17, 253, 24, 195}, 443)
+
+	// A TLS record header announcing 64 KB that never resolves to a server name.
+	data := append([]byte{0x16, 0x03, 0x01, 0xff, 0xff}, make([]byte, sniffLimit+4096)...)
+	go func() { _, _ = conn.Write(data) }()
+
+	got := make([]byte, sniffLimit)
+	require.NoError(t, host.SetReadDeadline(time.Now().Add(10*time.Second)))
+	_, err := io.ReadFull(host, got)
+	require.NoError(t, err, "past the sniff limit the flow is forwarded, not held forever")
+	assert.Equal(t, data[:sniffLimit], got)
+	assert.Empty(t, counts.report().Blocked)
+}
+
+func TestRelayFramesTCPDNSSplitAcrossPhoneWrites(t *testing.T) {
+	h := &fakeHost{conns: make(chan net.Conn, 4)}
+	r, counts := blockingRelay(t, h, testBlockList())
+	conn, host := dialPhoneTCP(t, r, h, [4]byte{192, 168, 77, 1}, 53)
+
+	frame := func(m []byte) []byte { return append(binary.BigEndian.AppendUint16(nil, uint16(len(m))), m...) }
+	blocked, allowed := frame(dnsQuery(t, 7, "mesu.apple.com")), frame(dnsQuery(t, 8, "ppq.apple.com"))
+	for _, piece := range [][]byte{blocked[:2], blocked[2:9], blocked[9:], allowed[:1], allowed[1:]} {
+		_, err := conn.Write(piece)
+		require.NoError(t, err)
+		time.Sleep(30 * time.Millisecond)
+	}
+
+	got := make([]byte, len(allowed))
+	require.NoError(t, host.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, err := io.ReadFull(host, got)
+	require.NoError(t, err)
+	assert.Equal(t, allowed, got, "the allowed query reaches the resolver whole, the blocked one not at all")
+
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	lenBuf := make([]byte, 2)
+	_, err = io.ReadFull(conn, lenBuf)
+	require.NoError(t, err)
+	msg := make([]byte, binary.BigEndian.Uint16(lenBuf))
+	_, err = io.ReadFull(conn, msg)
+	require.NoError(t, err)
+	var resp dnsmessage.Message
+	require.NoError(t, resp.Unpack(msg))
+	assert.Equal(t, dnsmessage.RCodeNameError, resp.RCode)
+	assert.Equal(t, []BlockedHost{{"mesu.apple.com", 1}}, counts.report().Blocked)
 }

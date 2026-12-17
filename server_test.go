@@ -9,6 +9,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -262,6 +263,9 @@ func TestReadUsbShareBlockList(t *testing.T) {
 	if _, err = read(`{"blockedHosts":`); err == nil {
 		t.Error("bad JSON must be refused")
 	}
+	if _, err = read(`{"blockedHosts":["mesu.apple.com","*.apple.com"]}`); err == nil || !strings.Contains(err.Error(), "blockedHosts[1]") {
+		t.Errorf("a name the list can never match must be refused, naming it: %v", err)
+	}
 	many := make([]string, usbnet.MaxBlockedHosts+1)
 	for i := range many {
 		many[i] = "h.example"
@@ -272,6 +276,14 @@ func TestReadUsbShareBlockList(t *testing.T) {
 	}
 	if _, err = read(`{"blockedHosts":["` + strings.Repeat("a", maxUsbShareStartBody) + `"]}`); err == nil {
 		t.Error("an oversized body must be refused")
+	}
+	longest := make([]string, usbnet.MaxBlockedHosts)
+	for i := range longest {
+		longest[i] = fmt.Sprintf("%03d.%s.%s.%s.%s", i, strings.Repeat("a", 61), strings.Repeat("b", 61), strings.Repeat("c", 61), strings.Repeat("d", 61))
+	}
+	full, _ := json.Marshal(map[string]interface{}{"blockedHosts": longest, "blockQuic": true})
+	if b, err := read(string(full)); err != nil || len(b.Hosts()) != usbnet.MaxBlockedHosts {
+		t.Errorf("the largest legal list (%d bytes) must fit the body limit: %v", len(full), err)
 	}
 }
 

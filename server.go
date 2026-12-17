@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"crypto/subtle"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -305,8 +306,9 @@ type usbShareStartBody struct {
 	BlockQUIC    bool     `json:"blockQuic"`
 }
 
-// maxUsbShareStartBody bounds the start body: MaxBlockedHosts names of up to 253 bytes, quoted.
-const maxUsbShareStartBody = 64 * 1024
+// maxUsbShareStartBody bounds the start body: MaxBlockedHosts names of up to 253 bytes, each
+// quoted and comma-separated (~128 KB), plus room for the rest.
+const maxUsbShareStartBody = 160 * 1024
 
 // readUsbShareBlockList reads the start body's block list; an empty body blocks nothing.
 func readUsbShareBlockList(w http.ResponseWriter, r *http.Request) (*usbnet.BlockList, error) {
@@ -323,6 +325,11 @@ func readUsbShareBlockList(w http.ResponseWriter, r *http.Request) (*usbnet.Bloc
 	}
 	if len(body.BlockedHosts) > usbnet.MaxBlockedHosts {
 		return nil, errBadRequest("too many blockedHosts")
+	}
+	for i, h := range body.BlockedHosts {
+		if !usbnet.ValidBlockedHost(h) {
+			return nil, errBadRequest(fmt.Sprintf("blockedHosts[%d] is not a host name", i))
+		}
 	}
 	return usbnet.NewBlockList(body.BlockedHosts, body.BlockQUIC), nil
 }

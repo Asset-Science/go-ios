@@ -90,7 +90,7 @@ func TestManagerKeepsBlockCountsAcrossReSharesUntilStop(t *testing.T) {
 	m.mu.Lock()
 	first := m.links[key("A")]
 	m.mu.Unlock()
-	assert.Same(t, block, first.link.relay.block, "the relay refuses what the station sent")
+	assert.Same(t, block, first.link.relay.block.Load(), "the relay refuses what the station sent")
 	assert.Equal(t, "A", first.link.relay.udid)
 	first.link.relay.counts.add("mesu.apple.com")
 	waitFor(t, func() bool { st, _ := m.Status("A"); return !st.Running })
@@ -114,8 +114,29 @@ func TestManagerKeepsBlockCountsAcrossReSharesUntilStop(t *testing.T) {
 	require.NoError(t, m.Start("A"))
 	st, _ = m.Status("A")
 	assert.Empty(t, st.Blocked, "a new share starts its count from zero")
-	assert.Nil(t, func() *BlockList { m.mu.Lock(); defer m.mu.Unlock(); return m.links[key("A")].link.relay.block }(), "Start blocks nothing")
+	assert.Nil(t, func() *BlockList { m.mu.Lock(); defer m.mu.Unlock(); return m.links[key("A")].link.relay.block.Load() }(), "Start blocks nothing")
 	stopped, report = m.StopReport("A")
 	assert.True(t, stopped)
 	assert.NotNil(t, report.Blocked, "the report's list is [] in JSON, never null")
+}
+
+func TestManagerSwapsTheListWhenAStartedPhoneIsStartedAgain(t *testing.T) {
+	m := newManager(func(string) (DeviceTransport, error) {
+		return &closingTransport{fakeTransport: &fakeTransport{in: make(chan []byte)}}, nil
+	}, func() netip.AddrPort { return netip.AddrPort{} }, nil)
+	t.Cleanup(func() { m.Stop("A") })
+
+	require.NoError(t, m.Start("A"))
+	m.mu.Lock()
+	first := m.links[key("A")]
+	m.mu.Unlock()
+	assert.Nil(t, first.link.relay.block.Load())
+
+	block := NewBlockList([]string{"mesu.apple.com"}, true)
+	require.NoError(t, m.StartBlocking("A", block))
+	m.mu.Lock()
+	second := m.links[key("A")]
+	m.mu.Unlock()
+	assert.Same(t, first, second, "the running link is kept")
+	assert.Same(t, block, second.link.relay.block.Load(), "new flows use the list the station sent last")
 }
