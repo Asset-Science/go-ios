@@ -14,8 +14,11 @@ package main
 // success returns the payload, failure returns {"error": "..."} with HTTP 4xx/5xx.
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"time"
@@ -247,17 +250,25 @@ func newServeMux() *http.ServeMux {
 	// DESK-4038: share the station's network with a phone over its USB network (NCM) link —
 	// Windows only. The phone must already be in network mode with the WinUSB package bound to
 	// its NCM function; these routes run the link and the userspace NAT, nothing more.
-	mux.HandleFunc("/usbshare/start", usbShareHandler(http.MethodPost, func(w http.ResponseWriter, udid string) {
-		if err := usbShares.Start(udid); err != nil {
+	// DESK-5498: the start body may carry the names to refuse the phone; /stop and /status report
+	// what was refused since the share started.
+	mux.HandleFunc("/usbshare/start", usbShareHandler(http.MethodPost, func(w http.ResponseWriter, r *http.Request, udid string) {
+		block, err := readUsbShareBlockList(w, r)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := usbShares.StartBlocking(udid, block); err != nil {
 			writeErr(w, http.StatusInternalServerError, err)
 			return
 		}
 		writeOK(w)
 	}))
-	mux.HandleFunc("/usbshare/stop", usbShareHandler(http.MethodPost, func(w http.ResponseWriter, udid string) {
-		writeJSON(w, http.StatusOK, map[string]interface{}{"stopped": usbShares.Stop(udid)})
+	mux.HandleFunc("/usbshare/stop", usbShareHandler(http.MethodPost, func(w http.ResponseWriter, _ *http.Request, udid string) {
+		stopped, report := usbShares.StopReport(udid)
+		writeJSON(w, http.StatusOK, map[string]interface{}{"stopped": stopped, "blocked": report.Blocked, "quic_dropped": report.QUICDropped})
 	}))
-	mux.HandleFunc("/usbshare/status", usbShareHandler(http.MethodGet, func(w http.ResponseWriter, udid string) {
+	mux.HandleFunc("/usbshare/status", usbShareHandler(http.MethodGet, func(w http.ResponseWriter, _ *http.Request, udid string) {
 		status, ok := usbShares.Status(udid)
 		if !ok {
 			writeErr(w, http.StatusNotFound, errBadRequest("not shared"))
@@ -274,7 +285,7 @@ var usbShares = usbnet.NewManager()
 
 // usbShareHandler requires the method and an explicit udid: unlike the device routes there is no
 // "the single attached device" default, because sharing acts on one specific phone's USB link.
-func usbShareHandler(method string, fn func(http.ResponseWriter, string)) http.HandlerFunc {
+func usbShareHandler(method string, fn func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != method {
 			writeErr(w, http.StatusMethodNotAllowed, errBadRequest(method+" required"))
@@ -285,8 +296,42 @@ func usbShareHandler(method string, fn func(http.ResponseWriter, string)) http.H
 			writeErr(w, http.StatusBadRequest, errBadRequest("udid required"))
 			return
 		}
-		fn(w, udid)
+		fn(w, r, udid)
 	}
+}
+
+// usbShareStartBody is the optional JSON body of /usbshare/start.
+type usbShareStartBody struct {
+	BlockedHosts []string `json:"blockedHosts"`
+	BlockQUIC    bool     `json:"blockQuic"`
+}
+
+// maxUsbShareStartBody bounds the start body: MaxBlockedHosts names of up to 253 bytes, each
+// quoted and comma-separated (~128 KB), plus room for the rest.
+const maxUsbShareStartBody = 160 * 1024
+
+// readUsbShareBlockList reads the start body's block list; an empty body blocks nothing.
+func readUsbShareBlockList(w http.ResponseWriter, r *http.Request) (*usbnet.BlockList, error) {
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxUsbShareStartBody))
+	if err != nil {
+		return nil, errBadRequest("start body too large or unreadable")
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, nil
+	}
+	var body usbShareStartBody
+	if err := json.Unmarshal(data, &body); err != nil {
+		return nil, errBadRequest("start body is not valid JSON: " + err.Error())
+	}
+	if len(body.BlockedHosts) > usbnet.MaxBlockedHosts {
+		return nil, errBadRequest("too many blockedHosts")
+	}
+	for i, h := range body.BlockedHosts {
+		if !usbnet.ValidBlockedHost(h) {
+			return nil, errBadRequest(fmt.Sprintf("blockedHosts[%d] is not a host name", i))
+		}
+	}
+	return usbnet.NewBlockList(body.BlockedHosts, body.BlockQUIC), nil
 }
 
 // authMiddleware hardens the loopback REST API against local abuse (DESK-3119
