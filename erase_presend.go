@@ -192,13 +192,14 @@ func eraseHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if p.err != nil {
-		// Unchanged from the old route: a device that cannot be found is 404, any other
-		// failure to open the service is 500. These fail fast, so they are not "notSent".
-		status := http.StatusInternalServerError
+		// A device that cannot be found is 404 (unchanged). A failure to open the service is
+		// 500 and, DESK-5254, marked notSent: it fails before anything reaches the device, so
+		// the caller may retry or fall back without assuming the erase executed.
 		if p.stage == stageResolveDevice {
-			status = http.StatusNotFound
+			writeErr(w, http.StatusNotFound, p.err)
+			return
 		}
-		writeErr(w, status, p.err)
+		writeJSON(w, http.StatusInternalServerError, notSentPayload(p.err.Error(), stageOpenService))
 		return
 	}
 	defer p.conn.Close()
