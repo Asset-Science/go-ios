@@ -26,6 +26,12 @@ import (
 // reboots or is erased some time after the connection ends: up to 8s measured.
 const deadTunnelGrace = 15 * time.Second
 
+// prohibitedRetryWait is the steady wait before a device that answered
+// ServiceProhibited is tried again, so its tunnel comes soon after activation.
+// A refused try was measured at 83ms, so a dozen such devices cost about 1s of
+// every wait.
+const prohibitedRetryWait = 10 * time.Second
+
 var netClient = &http.Client{
 	Timeout: time.Millisecond * 200,
 }
@@ -33,7 +39,7 @@ var netClient = &http.Client{
 var ErrTunnelNotFound = errors.New("tunnel not found")
 
 // errUnsupportedIOSVersion is permanent for a device, unlike every other start
-// failure (ServiceProhibited ends when the device is activated).
+// failure (ios.ServiceProhibited ends when the device is activated).
 var errUnsupportedIOSVersion = errors.New("unsupported iOS version")
 
 func CloseAgent() error {
@@ -325,7 +331,9 @@ func RefreshTunnelForDevice(udid string, tunnelInfoHost string, tunnelInfoPort i
 // a usbmux socket, so hammering a device that always fails leaks sockets).
 type failedDevice struct {
 	lastAttempt time.Time
-	failCount   int
+	// failCount drives the growing wait; a ServiceProhibited answer resets it.
+	failCount  int
+	prohibited bool
 }
 
 type TunnelManager struct {
@@ -494,12 +502,10 @@ func (m *TunnelManager) UpdateTunnels(ctx context.Context) error {
 			continue
 		}
 		if m.userspaceTUN && d.UserspaceTUNPort == 0 {
-			m.mux.Lock()
-			d.UserspaceTUNPort = m.basePort + m.portOffset
-			m.portOffset++
-			m.mux.Unlock()
+			d.UserspaceTUNPort = m.nextUserspacePort()
 		}
-		t, err := m.startTunnel(ctx, d)
+		waiting := localFailed[udid].prohibited
+		t, err := m.startTunnel(ctx, d, waiting)
 		if errors.Is(err, errUnsupportedIOSVersion) {
 			golog.Info("tunnel not supported on this device, not trying again until it reconnects", "module", logModule, "udid", udid, "reason", err)
 			m.mux.Lock()
@@ -512,9 +518,23 @@ func (m *TunnelManager) UpdateTunnels(ctx context.Context) error {
 			continue
 		}
 		if err != nil {
-			golog.Warn("failed to start tunnel", "module", logModule, "udid", udid, "error", err)
+			var refusal ios.ServiceError
+			failed := failedDevice{prohibited: errors.As(err, &refusal) && refusal.Reason == ios.ServiceProhibited}
+			switch {
+			case !failed.prohibited:
+				golog.Warn("failed to start tunnel", "module", logModule, "udid", udid, "error", err)
+			case !waiting:
+				golog.Warn("failed to start tunnel", "module", logModule, "udid", udid, "error", err,
+					"next", "trying again every "+prohibitedRetryWait.String()+" without logging it")
+			default:
+				golog.Debug("failed to start tunnel", "module", logModule, "udid", udid, "error", err)
+			}
 			m.mux.Lock()
-			m.failedDevices[udid] = failedDevice{lastAttempt: time.Now(), failCount: m.failedDevices[udid].failCount + 1}
+			if !failed.prohibited {
+				failed.failCount = m.failedDevices[udid].failCount + 1
+			}
+			failed.lastAttempt = time.Now()
+			m.failedDevices[udid] = failed
 			m.mux.Unlock()
 			continue
 		}
@@ -548,10 +568,35 @@ func shouldSkipDevice(d ios.DeviceEntry, failed map[string]failedDevice, now tim
 	if d.Properties.ConnectionType == "Network" {
 		return true
 	}
-	if f, ok := failed[d.Properties.SerialNumber]; ok && now.Sub(f.lastAttempt) < failedDeviceBackoff(f.failCount) {
-		return true
+	f, ok := failed[d.Properties.SerialNumber]
+	if !ok {
+		return false
 	}
-	return false
+	wait := failedDeviceBackoff(f.failCount)
+	if f.prohibited {
+		wait = prohibitedRetryWait
+	}
+	return now.Sub(f.lastAttempt) < wait
+}
+
+// nextUserspacePort returns a listener port for the next start: the ports above
+// basePort in turn, starting over after the last one, and never one a tunnel is
+// using. Every start takes one, so they would otherwise run out.
+func (m *TunnelManager) nextUserspacePort() int {
+	m.mux.Lock()
+	defer m.mux.Unlock()
+	used := make(map[int]bool, len(m.tunnels))
+	for _, t := range m.tunnels {
+		used[t.UserspaceTUNPort] = true
+	}
+	span := max(65535-m.basePort, 1)
+	for {
+		port := m.basePort + 1 + (m.portOffset-1)%span
+		m.portOffset++
+		if !used[port] || len(used) >= span {
+			return port
+		}
+	}
 }
 
 // failedDeviceBackoff returns how long to wait before retrying a device after
@@ -595,13 +640,21 @@ func (m *TunnelManager) stopTunnel(t Tunnel) error {
 	return t.Close()
 }
 
-func (m *TunnelManager) startTunnel(ctx context.Context, device ios.DeviceEntry) (Tunnel, error) {
-	golog.Info("start tunnel", "module", logModule, "udid", device.Properties.SerialNumber)
+// startTunnel connects to one device. quiet keeps the retries of a device that
+// waits for activation out of the log.
+func (m *TunnelManager) startTunnel(ctx context.Context, device ios.DeviceEntry, quiet bool) (Tunnel, error) {
+	log := golog.Info
+	if quiet {
+		log = golog.Debug
+	}
+	log("start tunnel", "module", logModule, "udid", device.Properties.SerialNumber)
 	startTunnelCtx, cancel := context.WithTimeout(ctx, m.startTunnelTimeout)
 	defer cancel()
 	productVersion := m.productVersion
 	if productVersion == nil {
-		productVersion = ios.GetProductVersion
+		productVersion = func(d ios.DeviceEntry) (*semver.Version, error) {
+			return ios.GetProductVersionWithin(d, tunnelReplyTimeout)
+		}
 	}
 	version, err := productVersion(device)
 	if err != nil {
