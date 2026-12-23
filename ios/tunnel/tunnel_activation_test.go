@@ -365,6 +365,29 @@ func TestNewConnectionDoesNotInheritTheWait(t *testing.T) {
 	}
 }
 
+// usbmux lists a phone with Wi-Fi sync twice, under one udid and two ids.
+func TestWiFiEntryDoesNotEndTheUSBWait(t *testing.T) {
+	usb := ios.DeviceEntry{DeviceID: 1, Properties: ios.DeviceProperties{SerialNumber: "xr", ConnectionType: "USB"}}
+	wifi := ios.DeviceEntry{DeviceID: 2, Properties: ios.DeviceProperties{SerialNumber: "xr", ConnectionType: "Network"}}
+	for name, entries := range map[string][]ios.DeviceEntry{"USB first": {usb, wifi}, "Wi-Fi first": {wifi, usb}} {
+		t.Run(name, func(t *testing.T) {
+			captureLogs(t)
+			phone := &fakeMuxPhone{id: 1, udid: "xr", refusal: "PasswordProtected"}
+			mux := startFakeUsbmuxd(t, phone)
+			tm := muxTestManager(t, phone)
+			tm.dl = stubDeviceLister{list: ios.DeviceList{DeviceList: entries}}
+
+			for i := 0; i < 5; i++ {
+				update(t, tm)
+			}
+
+			if got := mux.triesOf(phone); got != 1 {
+				t.Fatalf("tried %d times in 5 passes, want 1: the Wi-Fi entry ends the USB wait", got)
+			}
+		})
+	}
+}
+
 func TestRepeatedRefusalIsLoggedOnce(t *testing.T) {
 	logs := captureLogs(t)
 	phone := &fakeMuxPhone{id: 1, udid: "xr", refusal: "ServiceProhibited"}

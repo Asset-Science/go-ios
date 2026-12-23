@@ -498,6 +498,11 @@ func (m *TunnelManager) UpdateTunnels(ctx context.Context) error {
 		// failure backoff window. Either way, attempting a tunnel here would open
 		// a usbmux socket (via GetProductVersion) that, for a device that always
 		// fails, accumulates as a leaked socket every cycle.
+		// A network entry can't tunnel, and it shares the udid of the USB entry
+		// under another id, so it must not reach the records below.
+		if d.Properties.ConnectionType == "Network" {
+			continue
+		}
 		if id, marked := localUnsupported[udid]; marked && id == d.DeviceID {
 			continue
 		}
