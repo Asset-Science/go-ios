@@ -21,6 +21,11 @@ import (
 	"golang.org/x/exp/slices"
 )
 
+// deadTunnelGrace is how long a device may stay listed after its tunnel died
+// before the death counts as unexpected. usbmux drops a device that unplugs,
+// reboots or is erased some time after the connection ends: up to 8s measured.
+const deadTunnelGrace = 15 * time.Second
+
 var netClient = &http.Client{
 	Timeout: time.Millisecond * 200,
 }
@@ -424,6 +429,7 @@ func (m *TunnelManager) UpdateTunnels(ctx context.Context) error {
 	maps.Copy(localUnsupported, m.unsupportedDevices)
 	m.mux.Unlock()
 
+	listedAt := time.Now()
 	devices, err := m.dl.ListDevices()
 	if err != nil {
 		// ListDevices can fail transiently while a device disconnects/reconnects
@@ -443,6 +449,29 @@ func (m *TunnelManager) UpdateTunnels(ctx context.Context) error {
 	currentUDIDs := make(map[string]bool, len(devices.DeviceList))
 	for _, d := range devices.DeviceList {
 		currentUDIDs[d.Properties.SerialNumber] = true
+	}
+
+	// Tear down before starting, so that a slow start delays neither and a dead
+	// tunnel removed here is rebuilt in this same pass.
+	for udid, tun := range localTunnels {
+		diedAt, cause, dead := tun.death.state()
+		// A dead tunnel also counts as disconnected when the device has come
+		// back as a new connection in the meantime.
+		stillConnected := slices.ContainsFunc(devices.DeviceList, func(entry ios.DeviceEntry) bool {
+			return entry.Properties.SerialNumber == udid && (!dead || entry.DeviceID == tun.deviceID)
+		})
+		switch {
+		case !stillConnected:
+			if dead {
+				golog.Info("tunnel closed, the device disconnected", "module", logModule, "udid", udid, "error", cause)
+			}
+		case dead && listedAt.Sub(diedAt) >= deadTunnelGrace:
+			golog.Error("userspace tunnel data plane stopped unexpectedly, tearing down tunnel", "module", logModule, "udid", udid, "error", cause)
+		default:
+			continue
+		}
+		_ = m.stopTunnel(tun)
+		delete(localTunnels, udid)
 	}
 
 	for _, d := range devices.DeviceList {
@@ -485,19 +514,12 @@ func (m *TunnelManager) UpdateTunnels(ctx context.Context) error {
 			m.mux.Unlock()
 			continue
 		}
+		t.deviceID = d.DeviceID
 		m.mux.Lock()
 		delete(m.failedDevices, udid)
 		localTunnels[udid] = t
 		m.tunnels[udid] = t
 		m.mux.Unlock()
-	}
-	for udid, tun := range localTunnels {
-		stillConnected := slices.ContainsFunc(devices.DeviceList, func(entry ios.DeviceEntry) bool {
-			return entry.Properties.SerialNumber == udid
-		})
-		if !stillConnected {
-			_ = m.stopTunnel(tun)
-		}
 	}
 	m.mux.Lock()
 	for udid := range m.failedDevices {
@@ -592,7 +614,10 @@ func (m *TunnelManager) startTunnel(ctx context.Context, device ios.DeviceEntry)
 func (m *TunnelManager) ListTunnels() ([]Tunnel, error) {
 	m.mux.Lock()
 	defer m.mux.Unlock()
-	return maps.Values(m.tunnels), nil
+	return slices.DeleteFunc(maps.Values(m.tunnels), func(t Tunnel) bool {
+		_, _, dead := t.death.state()
+		return dead
+	}), nil
 }
 
 func (m *TunnelManager) FindTunnel(udid string) (Tunnel, error) {

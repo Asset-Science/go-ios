@@ -48,6 +48,9 @@ type Endpoint struct {
 	// wg keeps track of running goroutines.
 	wg sync.WaitGroup
 
+	// readErr is what stopped the inbound loop. Read it only after Wait.
+	readErr error
+
 	// metrics counts packets/bytes and accumulates wall-time spent in each stage
 	// of the two pump loops, so we can see where the data plane spends its time
 	// (device read vs gVisor inject vs waiting for gVisor vs device write).
@@ -152,9 +155,11 @@ func (e *Endpoint) dispatchLoop(cancel context.CancelFunc) {
 		e.metrics.readNanos.Add(uint64(time.Since(readStart)))
 		if err != nil {
 			// This loop dying tears down the whole tunnel data plane (its
-			// deferred cancel also stops outboundLoop), so make the cause
-			// visible instead of failing silently.
-			golog.Error("userspace tunnel inbound dispatch loop stopped", "module", logModule, "error", err)
+			// deferred cancel also stops outboundLoop). Keep the cause for
+			// whoever waits: an explicit close and a disconnected device end
+			// up here too, so it is not an error by itself.
+			e.readErr = err
+			golog.Debug("userspace tunnel inbound dispatch loop stopped", "module", logModule, "error", err)
 			break
 		}
 

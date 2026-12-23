@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/danielpaulus/go-ios/ios"
@@ -38,6 +39,35 @@ type Tunnel struct {
 	UserspaceTUN     bool `json:"userspaceTun"`
 	UserspaceTUNPort int  `json:"userspaceTunPort"`
 	closer           func() error
+	// death is set when the data plane stops on its own; nil means the tunnel
+	// does not report that.
+	death *tunnelDeath
+	// deviceID is usbmux's id for the connection the tunnel was started on.
+	deviceID int
+}
+
+// tunnelDeath records that a tunnel's data plane stopped without being closed.
+type tunnelDeath struct {
+	mu    sync.Mutex
+	at    time.Time
+	cause error
+}
+
+func (d *tunnelDeath) record(cause error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.at = time.Now()
+	d.cause = cause
+}
+
+// state returns when and why the tunnel died; ok is false while it is alive.
+func (d *tunnelDeath) state() (at time.Time, cause error, ok bool) {
+	if d == nil {
+		return time.Time{}, nil, false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.at, d.cause, !d.at.IsZero()
 }
 
 // Close closes the connection to the device and removes the virtual network interface from the host
@@ -261,6 +291,31 @@ func forwardDataToInterface(ctx context.Context, conn *quic.Conn, w io.Writer) e
 			}
 		}
 	}
+}
+
+// tunnelReplyTimeout bounds the wait for a device's answer on the lockdown
+// tunnel. Devices are connected one at a time, so a rebooting one that never
+// answers stalls all the others. Healthy replies have been measured at up to
+// 9.4s, the hanging ones at 23s to 57s.
+var tunnelReplyTimeout = 15 * time.Second
+
+// exchangeTunnelParametersWithLimit runs exchangeCoreTunnelParameters on a
+// device service connection and closes the connection, which unblocks the
+// read, when no reply arrives within tunnelReplyTimeout. A reply that loses the
+// race with the limit is discarded. On any error the connection is closed; on
+// success it belongs to the caller.
+func exchangeTunnelParametersWithLimit(conn io.ReadWriteCloser) (tunnelParameters, error) {
+	limit := tunnelReplyTimeout
+	timer := time.AfterFunc(limit, func() { _ = conn.Close() })
+	parameters, err := exchangeCoreTunnelParameters(conn)
+	if !timer.Stop() {
+		return tunnelParameters{}, fmt.Errorf("no tunnel reply within %s: %w", limit, context.DeadlineExceeded)
+	}
+	if err != nil {
+		_ = conn.Close()
+		return tunnelParameters{}, err
+	}
+	return parameters, nil
 }
 
 func exchangeCoreTunnelParameters(stream io.ReadWriteCloser) (tunnelParameters, error) {
