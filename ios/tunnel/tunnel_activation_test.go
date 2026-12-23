@@ -333,6 +333,38 @@ func TestAnotherErrorAfterRefusalsStartsTheGrowingWaitAgain(t *testing.T) {
 	}
 }
 
+// A reboot that the busy manager never saw still starts clean: no wait and no
+// quiet log carried over from the old connection.
+func TestNewConnectionDoesNotInheritTheWait(t *testing.T) {
+	for _, refusal := range []string{"PasswordProtected", "ServiceProhibited"} {
+		t.Run(refusal, func(t *testing.T) {
+			logs := captureLogs(t)
+			phone := &fakeMuxPhone{id: 1, udid: "xr", refusal: refusal}
+			mux := startFakeUsbmuxd(t, phone)
+			tm := muxTestManager(t, phone)
+			refuseFor(t, tm, 5)
+			tries := mux.triesOf(phone)
+			warned := len(logs.lines("WARN", "failed to start tunnel"))
+
+			mux.set(func() {
+				phone.id = 2
+				mux.phones = map[int]*fakeMuxPhone{2: phone}
+			})
+			again := devEntry("xr", "USB")
+			again.DeviceID = 2
+			tm.dl = stubDeviceLister{list: ios.DeviceList{DeviceList: []ios.DeviceEntry{again}}}
+			update(t, tm)
+
+			if got := mux.triesOf(phone); got != tries+1 {
+				t.Fatal("the new connection was not tried at once: it waits out the old connection's failures")
+			}
+			if got := len(logs.lines("WARN", "failed to start tunnel")); got != warned+1 {
+				t.Fatalf("the first refusal of the new connection was not logged (%d WARN lines, want %d)", got, warned+1)
+			}
+		})
+	}
+}
+
 func TestRepeatedRefusalIsLoggedOnce(t *testing.T) {
 	logs := captureLogs(t)
 	phone := &fakeMuxPhone{id: 1, udid: "xr", refusal: "ServiceProhibited"}

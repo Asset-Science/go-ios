@@ -2,7 +2,6 @@ package tunnel
 
 import (
 	"context"
-	"errors"
 	"testing"
 	"time"
 
@@ -99,7 +98,7 @@ func TestUnsupportedMarkEndsWithTheConnection(t *testing.T) {
 func TestServiceProhibitedIsTriedAgain(t *testing.T) {
 	calls := 0
 	lister := &stubDeviceLister{list: ios.DeviceList{DeviceList: []ios.DeviceEntry{devEntry("ios18", "USB")}}}
-	prohibited := errors.New("Could not start service:" + coreDeviceProxy + " with reason:'ServiceProhibited'. Have you mounted the Developer Image?")
+	prohibited := ios.ServiceError{Service: coreDeviceProxy, Reason: ios.ServiceProhibited}
 	tm := retryTestManager("18.7.12", countingStarter{calls: &calls, err: prohibited}, lister)
 
 	for i := 0; i < 3; i++ {
