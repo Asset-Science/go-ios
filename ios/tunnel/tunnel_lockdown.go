@@ -15,7 +15,7 @@ import (
 const coreDeviceProxy = "com.apple.internal.devicecompute.CoreDeviceProxy"
 
 func ConnectTunnelLockdown(device ios.DeviceEntry) (Tunnel, error) {
-	conn, err := ios.ConnectToService(device, coreDeviceProxy)
+	conn, err := ios.ConnectToServiceWithin(device, coreDeviceProxy, tunnelReplyTimeout)
 	if err != nil {
 		return Tunnel{}, err
 	}

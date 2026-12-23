@@ -190,7 +190,7 @@ func (iface *UserSpaceTUNInterface) Init(mtu uint32, connToTUNIface io.ReadWrite
 }
 
 func ConnectUserSpaceTunnelLockdown(device ios.DeviceEntry, ifacePort int) (Tunnel, error) {
-	conn, err := ios.ConnectToService(device, coreDeviceProxy)
+	conn, err := ios.ConnectToServiceWithin(device, coreDeviceProxy, tunnelReplyTimeout)
 	if err != nil {
 		return Tunnel{}, err
 	}

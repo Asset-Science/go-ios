@@ -293,10 +293,11 @@ func forwardDataToInterface(ctx context.Context, conn *quic.Conn, w io.Writer) e
 	}
 }
 
-// tunnelReplyTimeout bounds the wait for a device's answer on the lockdown
-// tunnel. Devices are connected one at a time, so a rebooting one that never
-// answers stalls all the others. Healthy replies have been measured at up to
-// 9.4s, the hanging ones at 23s to 57s.
+// tunnelReplyTimeout bounds each step that waits for a device while a tunnel
+// is set up: reading its version, starting the service and the tunnel reply.
+// Devices are connected one at a time, so a rebooting one that never answers
+// stalls all the others. Healthy replies have been measured at up to 9.4s, the
+// hanging ones at 23s to 57s.
 var tunnelReplyTimeout = 15 * time.Second
 
 // exchangeTunnelParametersWithLimit runs exchangeCoreTunnelParameters on a
