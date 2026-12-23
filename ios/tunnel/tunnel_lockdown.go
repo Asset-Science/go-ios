@@ -15,7 +15,7 @@ import (
 const coreDeviceProxy = "com.apple.internal.devicecompute.CoreDeviceProxy"
 
 func ConnectTunnelLockdown(device ios.DeviceEntry) (Tunnel, error) {
-	conn, err := ios.ConnectToService(device, coreDeviceProxy)
+	conn, err := ios.ConnectToServiceWithin(device, coreDeviceProxy, tunnelReplyTimeout)
 	if err != nil {
 		return Tunnel{}, err
 	}
@@ -25,13 +25,14 @@ func ConnectTunnelLockdown(device ios.DeviceEntry) (Tunnel, error) {
 func connectToTunnelLockdown(ctx context.Context, device ios.DeviceEntry, connToDevice io.ReadWriteCloser) (Tunnel, error) {
 	golog.Info("connect to lockdown tunnel endpoint on device", "module", logModule, "udid", device.Properties.SerialNumber)
 
-	tunnelInfo, err := exchangeCoreTunnelParameters(connToDevice)
+	tunnelInfo, err := exchangeTunnelParametersWithLimit(connToDevice)
 	if err != nil {
 		return Tunnel{}, fmt.Errorf("could not exchange tunnel parameters. %w", err)
 	}
 
 	utunIface, err := setupTunnelInterface(tunnelInfo)
 	if err != nil {
+		_ = connToDevice.Close()
 		return Tunnel{}, fmt.Errorf("could not setup tunnel interface. %w", err)
 	}
 
