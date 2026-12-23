@@ -334,6 +334,9 @@ type failedDevice struct {
 	// failCount drives the growing wait; a ServiceProhibited answer resets it.
 	failCount  int
 	prohibited bool
+	// deviceID is usbmux's id for the connection that failed. The record ends
+	// with it, also when a replug was never seen as a missing device.
+	deviceID int
 }
 
 type TunnelManager struct {
@@ -498,6 +501,12 @@ func (m *TunnelManager) UpdateTunnels(ctx context.Context) error {
 		if id, marked := localUnsupported[udid]; marked && id == d.DeviceID {
 			continue
 		}
+		if f, ok := localFailed[udid]; ok && f.deviceID != d.DeviceID {
+			delete(localFailed, udid)
+			m.mux.Lock()
+			delete(m.failedDevices, udid)
+			m.mux.Unlock()
+		}
 		if shouldSkipDevice(d, localFailed, time.Now()) {
 			continue
 		}
@@ -534,6 +543,7 @@ func (m *TunnelManager) UpdateTunnels(ctx context.Context) error {
 				failed.failCount = m.failedDevices[udid].failCount + 1
 			}
 			failed.lastAttempt = time.Now()
+			failed.deviceID = d.DeviceID
 			m.failedDevices[udid] = failed
 			m.mux.Unlock()
 			continue
