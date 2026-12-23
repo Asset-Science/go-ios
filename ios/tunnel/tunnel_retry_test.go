@@ -75,6 +75,25 @@ func TestDeviceBelowIOS17IsNotTriedAgainUntilReplugged(t *testing.T) {
 	}
 }
 
+// A replug that happens while the manager is busy never shows up as a missing
+// device, only as a new usbmux connection.
+func TestUnsupportedMarkEndsWithTheConnection(t *testing.T) {
+	calls := 0
+	entry := devEntry("ios16", "USB")
+	entry.DeviceID = 1
+	lister := &stubDeviceLister{list: ios.DeviceList{DeviceList: []ios.DeviceEntry{entry}}}
+	tm := retryTestManager("16.7.16", countingStarter{calls: &calls}, lister)
+
+	update(t, tm)
+	entry.DeviceID = 2
+	lister.list = ios.DeviceList{DeviceList: []ios.DeviceEntry{entry}}
+	update(t, tm)
+
+	if calls != 2 {
+		t.Fatalf("new connection of the same device: %d attempts in total, want 2", calls)
+	}
+}
+
 // ServiceProhibited is what iOS 18 answers until the device is activated, so it
 // must never be remembered.
 func TestServiceProhibitedIsTriedAgain(t *testing.T) {

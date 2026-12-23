@@ -233,6 +233,8 @@ func connectToUserspaceTunnelLockdown(ctx context.Context, device ios.DeviceEntr
 		var err error
 		closeOnce.Do(func() {
 			close(statsDone)
+			// Closing the stack aborts the open client connections.
+			iface.endpoint.down.Store(true)
 			iface.networkStack.Close()
 			err = errors.Join(connToDevice.Close(), listener.Close())
 		})
@@ -353,6 +355,10 @@ func handleUserspaceConn(iface UserSpaceTUNInterface, client net.Conn) {
 	golog.Info("Received connection request to device", "module", logModule, "ip", remoteAddr, "port", port)
 
 	if err := iface.TunnelRWCThroughInterface(0, remoteAddr, uint16(port), client); err != nil {
-		golog.Error("userspace tunnel connection failed", "module", logModule, "ip", remoteAddr, "port", port, "error", err)
+		level := golog.Error
+		if iface.endpoint.down.Load() {
+			level = golog.Info
+		}
+		level("userspace tunnel connection failed", "module", logModule, "ip", remoteAddr, "port", port, "error", err)
 	}
 }
