@@ -3,10 +3,12 @@ package tunnel
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"io"
 	"log/slog"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -207,6 +209,82 @@ func TestDeviceBackAsANewConnectionIsNotAnError(t *testing.T) {
 	}
 	if tunnels, _ := tm.ListTunnels(); len(phones) != 2 || len(tunnels) != 1 {
 		t.Fatalf("no new tunnel for the new connection: %d starts, tunnels %v", len(phones), tunnels)
+	}
+}
+
+// A host process is usually connected through the tunnel when the phone goes.
+func TestDisconnectWithAnOpenConnectionIsNotAnError(t *testing.T) {
+	t.Run("the connection to the phone ends", func(t *testing.T) {
+		endWithOpenConnection(t, func(_ Tunnel, phone net.Conn) { phone.Close() })
+	})
+	// The manager, a DELETE or a shutdown closes the tunnel first.
+	t.Run("the tunnel is closed", func(t *testing.T) {
+		endWithOpenConnection(t, func(tun Tunnel, _ net.Conn) { _ = tun.Close() })
+	})
+}
+
+func endWithOpenConnection(t *testing.T, end func(Tunnel, net.Conn)) {
+	logs := captureLogs(t)
+	toTunnel, phone := net.Pipe()
+	t.Cleanup(func() { phone.Close() })
+	connecting := make(chan struct{})
+	go func() {
+		if readHandshakeRequest(phone) != nil {
+			return
+		}
+		if _, err := phone.Write(handshakeReply()); err != nil {
+			return
+		}
+		packet := make([]byte, 2000)
+		var once sync.Once
+		for {
+			n, err := phone.Read(packet)
+			if err != nil {
+				return
+			}
+			// The IPv6 next header of the client's connection attempt is TCP.
+			if n > 6 && packet[6] == 6 {
+				once.Do(func() { close(connecting) })
+			}
+		}
+	}()
+
+	free, err := net.Listen("tcp", "localhost:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	port := free.Addr().(*net.TCPAddr).Port
+	free.Close()
+
+	tun, err := connectToUserspaceTunnelLockdown(context.Background(), devEntry("busy", "USB"), toTunnel, port)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { _ = tun.Close() })
+	client, err := net.Dial("tcp", net.JoinHostPort("localhost", strconv.Itoa(port)))
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	t.Cleanup(func() { client.Close() })
+	preamble := make([]byte, 20)
+	copy(preamble, net.ParseIP("fd00::1"))
+	binary.LittleEndian.PutUint32(preamble[16:], 1234)
+	if _, err := client.Write(preamble); err != nil {
+		t.Fatalf("Write preamble: %v", err)
+	}
+	select {
+	case <-connecting:
+	case <-time.After(2 * time.Second):
+		t.Fatal("setup: the client's connection never reached the phone")
+	}
+
+	end(tun, phone)
+	waitFor(t, "the client's connection to end", func() bool {
+		return strings.Contains(logs.String(), "userspace tunnel connection")
+	})
+
+	if errs := logs.lines("ERROR", ""); len(errs) != 0 {
+		t.Fatalf("a disconnect with an open connection was logged as ERROR:\n%s", strings.Join(errs, "\n"))
 	}
 }
 

@@ -337,9 +337,10 @@ type TunnelManager struct {
 	// failedDevices tracks devices whose tunnel start failed (keyed by udid) so
 	// UpdateTunnels can back off before retrying them.
 	failedDevices map[string]failedDevice
-	// unsupportedDevices holds the udids that can never have a tunnel (iOS below
-	// 17). They are not tried again until they disconnect.
-	unsupportedDevices   map[string]bool
+	// unsupportedDevices holds the devices that can never have a tunnel (iOS
+	// below 17), as udid to usbmux DeviceID. They are not tried again until
+	// they disconnect.
+	unsupportedDevices   map[string]int
 	startTunnelTimeout   time.Duration
 	firstUpdateCompleted bool
 	userspaceTUN         bool
@@ -425,7 +426,7 @@ func (m *TunnelManager) UpdateTunnels(ctx context.Context) error {
 	maps.Copy(localTunnels, m.tunnels)
 	localFailed := map[string]failedDevice{}
 	maps.Copy(localFailed, m.failedDevices)
-	localUnsupported := map[string]bool{}
+	localUnsupported := map[string]int{}
 	maps.Copy(localUnsupported, m.unsupportedDevices)
 	m.mux.Unlock()
 
@@ -486,7 +487,10 @@ func (m *TunnelManager) UpdateTunnels(ctx context.Context) error {
 		// failure backoff window. Either way, attempting a tunnel here would open
 		// a usbmux socket (via GetProductVersion) that, for a device that always
 		// fails, accumulates as a leaked socket every cycle.
-		if localUnsupported[udid] || shouldSkipDevice(d, localFailed, time.Now()) {
+		if id, marked := localUnsupported[udid]; marked && id == d.DeviceID {
+			continue
+		}
+		if shouldSkipDevice(d, localFailed, time.Now()) {
 			continue
 		}
 		if m.userspaceTUN && d.UserspaceTUNPort == 0 {
@@ -500,9 +504,9 @@ func (m *TunnelManager) UpdateTunnels(ctx context.Context) error {
 			golog.Info("tunnel not supported on this device, not trying again until it reconnects", "module", logModule, "udid", udid, "reason", err)
 			m.mux.Lock()
 			if m.unsupportedDevices == nil {
-				m.unsupportedDevices = map[string]bool{}
+				m.unsupportedDevices = map[string]int{}
 			}
-			m.unsupportedDevices[udid] = true
+			m.unsupportedDevices[udid] = d.DeviceID
 			delete(m.failedDevices, udid)
 			m.mux.Unlock()
 			continue
