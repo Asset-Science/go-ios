@@ -27,6 +27,10 @@ var netClient = &http.Client{
 
 var ErrTunnelNotFound = errors.New("tunnel not found")
 
+// errUnsupportedIOSVersion is permanent for a device, unlike every other start
+// failure (ServiceProhibited ends when the device is activated).
+var errUnsupportedIOSVersion = errors.New("unsupported iOS version")
+
 func CloseAgent() error {
 	_, err := netClient.Get(fmt.Sprintf("http://%s:%d/shutdown", ios.HttpApiHost(), ios.HttpApiPort()))
 	if err != nil {
@@ -327,7 +331,10 @@ type TunnelManager struct {
 	tunnels map[string]Tunnel
 	// failedDevices tracks devices whose tunnel start failed (keyed by udid) so
 	// UpdateTunnels can back off before retrying them.
-	failedDevices        map[string]failedDevice
+	failedDevices map[string]failedDevice
+	// unsupportedDevices holds the udids that can never have a tunnel (iOS below
+	// 17). They are not tried again until they disconnect.
+	unsupportedDevices   map[string]bool
 	startTunnelTimeout   time.Duration
 	firstUpdateCompleted bool
 	userspaceTUN         bool
@@ -339,6 +346,9 @@ type TunnelManager struct {
 	// basePort is the base for derived userspace listener ports (the agent's own
 	// tunnel-info port), so per-device agents on different ports don't collide.
 	basePort int
+	// productVersion reads a device's iOS version; nil means
+	// ios.GetProductVersion. Tests replace it.
+	productVersion func(ios.DeviceEntry) (*semver.Version, error)
 }
 
 // NewTunnelManager creates a new TunnelManager instance for setting up device tunnels for all connected devices
@@ -410,6 +420,8 @@ func (m *TunnelManager) UpdateTunnels(ctx context.Context) error {
 	maps.Copy(localTunnels, m.tunnels)
 	localFailed := map[string]failedDevice{}
 	maps.Copy(localFailed, m.failedDevices)
+	localUnsupported := map[string]bool{}
+	maps.Copy(localUnsupported, m.unsupportedDevices)
 	m.mux.Unlock()
 
 	devices, err := m.dl.ListDevices()
@@ -445,7 +457,7 @@ func (m *TunnelManager) UpdateTunnels(ctx context.Context) error {
 		// failure backoff window. Either way, attempting a tunnel here would open
 		// a usbmux socket (via GetProductVersion) that, for a device that always
 		// fails, accumulates as a leaked socket every cycle.
-		if shouldSkipDevice(d, localFailed, time.Now()) {
+		if localUnsupported[udid] || shouldSkipDevice(d, localFailed, time.Now()) {
 			continue
 		}
 		if m.userspaceTUN && d.UserspaceTUNPort == 0 {
@@ -455,6 +467,17 @@ func (m *TunnelManager) UpdateTunnels(ctx context.Context) error {
 			m.mux.Unlock()
 		}
 		t, err := m.startTunnel(ctx, d)
+		if errors.Is(err, errUnsupportedIOSVersion) {
+			golog.Info("tunnel not supported on this device, not trying again until it reconnects", "module", logModule, "udid", udid, "reason", err)
+			m.mux.Lock()
+			if m.unsupportedDevices == nil {
+				m.unsupportedDevices = map[string]bool{}
+			}
+			m.unsupportedDevices[udid] = true
+			delete(m.failedDevices, udid)
+			m.mux.Unlock()
+			continue
+		}
 		if err != nil {
 			golog.Warn("failed to start tunnel", "module", logModule, "udid", udid, "error", err)
 			m.mux.Lock()
@@ -480,6 +503,11 @@ func (m *TunnelManager) UpdateTunnels(ctx context.Context) error {
 	for udid := range m.failedDevices {
 		if !currentUDIDs[udid] {
 			delete(m.failedDevices, udid)
+		}
+	}
+	for udid := range m.unsupportedDevices {
+		if !currentUDIDs[udid] {
+			delete(m.unsupportedDevices, udid)
 		}
 	}
 	m.firstUpdateCompleted = true
@@ -545,7 +573,11 @@ func (m *TunnelManager) startTunnel(ctx context.Context, device ios.DeviceEntry)
 	golog.Info("start tunnel", "module", logModule, "udid", device.Properties.SerialNumber)
 	startTunnelCtx, cancel := context.WithTimeout(ctx, m.startTunnelTimeout)
 	defer cancel()
-	version, err := ios.GetProductVersion(device)
+	productVersion := m.productVersion
+	if productVersion == nil {
+		productVersion = ios.GetProductVersion
+	}
+	version, err := productVersion(device)
 	if err != nil {
 		return Tunnel{}, fmt.Errorf("startTunnel: failed to get device version: %w", err)
 	}
@@ -606,7 +638,7 @@ func (m manualPairingTunnelStart) StartTunnel(ctx context.Context, device ios.De
 		}
 		return ManualPairAndConnectToTunnel(ctx, device, p)
 	}
-	return Tunnel{}, fmt.Errorf("manualPairingTunnelStart: unsupported iOS version %s", version.String())
+	return Tunnel{}, fmt.Errorf("manualPairingTunnelStart: %w %s", errUnsupportedIOSVersion, version.String())
 }
 
 type deviceList struct {
