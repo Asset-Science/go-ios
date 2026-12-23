@@ -494,10 +494,6 @@ func (m *TunnelManager) UpdateTunnels(ctx context.Context) error {
 		if _, exists := localTunnels[udid]; exists {
 			continue
 		}
-		// Skip network devices (they can't tunnel) and devices still inside their
-		// failure backoff window. Either way, attempting a tunnel here would open
-		// a usbmux socket (via GetProductVersion) that, for a device that always
-		// fails, accumulates as a leaked socket every cycle.
 		// A network entry can't tunnel, and it shares the udid of the USB entry
 		// under another id, so it must not reach the records below.
 		if d.Properties.ConnectionType == "Network" {
@@ -512,6 +508,8 @@ func (m *TunnelManager) UpdateTunnels(ctx context.Context) error {
 			delete(m.failedDevices, udid)
 			m.mux.Unlock()
 		}
+		// Skip devices still inside their wait: every attempt opens usbmux
+		// connections, so a device that always fails must not be tried each pass.
 		if shouldSkipDevice(d, localFailed, time.Now()) {
 			continue
 		}
