@@ -3,6 +3,7 @@ package ios
 import (
 	"bytes"
 	"fmt"
+	"time"
 
 	"github.com/Masterminds/semver"
 
@@ -154,7 +155,11 @@ func (lockDownConn *LockDownConnection) GetValues() (GetAllValuesResponse, error
 
 // GetProductVersion gets the iOS version of a device
 func GetProductVersion(device DeviceEntry) (*semver.Version, error) {
-	lockdownConnection, err := ConnectLockdownWithSession(device)
+	return getProductVersion(device, time.Time{})
+}
+
+func getProductVersion(device DeviceEntry, deadline time.Time) (*semver.Version, error) {
+	lockdownConnection, err := connectLockdownWithSession(device, deadline)
 	if err != nil {
 		return &semver.Version{}, err
 	}

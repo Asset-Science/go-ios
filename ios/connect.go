@@ -88,24 +88,35 @@ func (muxConn *UsbMuxConnection) ConnectLockdown(deviceID int) (*LockDownConnect
 }
 
 func ConnectToService(device DeviceEntry, serviceName string) (DeviceConnectionInterface, error) {
-	startServiceResponse, err := StartService(device, serviceName)
+	return connectToService(device, serviceName, time.Time{})
+}
+
+func connectToService(device DeviceEntry, serviceName string, deadline time.Time) (DeviceConnectionInterface, error) {
+	startServiceResponse, err := startService(device, serviceName, deadline)
 	if err != nil {
 		return nil, err
 	}
-	pairRecord, err := ReadPairRecord(device.Properties.SerialNumber)
+	pairRecord, err := readPairRecord(device.Properties.SerialNumber, deadline)
 	if err != nil {
 		return nil, err
 	}
 
-	muxConn, err := NewUsbMuxConnectionSimple()
+	muxConn, err := newUsbMuxConnectionBy(deadline)
 	if err != nil {
 		return nil, fmt.Errorf("Could not connect to usbmuxd socket, is it running? %w", err)
 	}
 	err = muxConn.connectWithStartServiceResponse(device.DeviceID, startServiceResponse, pairRecord)
 	if err != nil {
+		_ = muxConn.Close()
 		return nil, err
 	}
-	return muxConn.ReleaseDeviceConnection(), nil
+	conn := muxConn.ReleaseDeviceConnection()
+	// The deadline is for the setup only.
+	if err := conn.Conn().SetDeadline(time.Time{}); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
 }
 
 // RsdPortForService looks up the port a service is listening on in the given RSD service list.
@@ -225,11 +236,21 @@ func (muxConn *UsbMuxConnection) connectWithStartServiceResponse(deviceID int, s
 }
 
 func ConnectLockdownWithSession(device DeviceEntry) (*LockDownConnection, error) {
-	muxConnection, err := NewUsbMuxConnectionSimple()
+	return connectLockdownWithSession(device, time.Time{})
+}
+
+func connectLockdownWithSession(device DeviceEntry, deadline time.Time) (*LockDownConnection, error) {
+	muxConnection, err := newUsbMuxConnectionBy(deadline)
 	if err != nil {
 		return nil, fmt.Errorf("USBMuxConnection failed with: %v", err)
 	}
-	defer muxConnection.ReleaseDeviceConnection()
+	// On success the lockdown connection owns the socket.
+	connected := false
+	defer func() {
+		if !connected {
+			_ = muxConnection.Close()
+		}
+	}()
 
 	pairRecord, err := muxConnection.ReadPair(device.Properties.SerialNumber)
 	if err != nil {
@@ -244,6 +265,7 @@ func ConnectLockdownWithSession(device DeviceEntry) (*LockDownConnection, error)
 	if err != nil {
 		return nil, fmt.Errorf("StartSession failed: %+v error: %v", resp, err)
 	}
+	connected = true
 	return lockdownConnection, nil
 }
 
