@@ -192,13 +192,14 @@ func eraseHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if p.err != nil {
-		// Unchanged from the old route: a device that cannot be found is 404, any other
-		// failure to open the service is 500. These fail fast, so they are not "notSent".
-		status := http.StatusInternalServerError
+		// A device that cannot be found is 404 (unchanged). A failure to open the service is
+		// 500 and, DESK-5254, marked notSent: it fails before anything reaches the device, so
+		// the caller may retry or fall back without assuming the erase executed.
 		if p.stage == stageResolveDevice {
-			status = http.StatusNotFound
+			writeErr(w, http.StatusNotFound, p.err)
+			return
 		}
-		writeErr(w, status, p.err)
+		writeJSON(w, http.StatusInternalServerError, notSentPayload(p.err.Error(), stageOpenService))
 		return
 	}
 	defer p.conn.Close()
@@ -244,6 +245,13 @@ func runBoundedEraseCLI(udid string, force bool) {
 		if p.stage == stageResolveDevice {
 			exitIfError("Device not found: "+udid, p.err)
 		}
+		// Unlike the route, no notSent payload here, on purpose. On the route the status tells
+		// the two notSent cases apart: 503 is "not answering, try again later", 500 is "refused,
+		// use another way". On stdout the caller sees only the payload and reads it as the first,
+		// so a phone that refuses the service would be waited for without end. After a plain
+		// failure the caller assumes that the erase may have run: it watches for a shutdown before
+		// it sends another erase, and it uses no fallback. That stays the answer here until the
+		// caller can tell the two cases apart.
 		exitIfError("failed erasing", p.err)
 		return
 	}

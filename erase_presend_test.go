@@ -4,10 +4,15 @@ package main
 // run without usbmuxd or a device.
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -108,9 +113,10 @@ func TestEraseResolveDeviceHangIsReportedAsNotSent(t *testing.T) {
 	}
 }
 
-// Fast failures keep their old meaning (404 / 500) and are not "notSent": PDD already
-// handles them by trying its next backend.
-func TestEraseFastFailuresKeepTheirOldStatus(t *testing.T) {
+// A device that cannot be found keeps its old meaning (404) and is not "notSent": PDD
+// already handles it by trying its next backend. (An open-service failure is now marked
+// notSent: TestEraseOpenServiceFailureIsMarkedNotSent.)
+func TestEraseDeviceNotFoundKeepsItsOldStatus(t *testing.T) {
 	withEraseSeams(t, time.Second,
 		func(string) (ios.DeviceEntry, error) { return ios.DeviceEntry{}, errors.New("not found") },
 		func(ios.DeviceEntry) (eraseServiceConn, error) { return nil, nil },
@@ -119,13 +125,82 @@ func TestEraseFastFailuresKeepTheirOldStatus(t *testing.T) {
 	if rec.Code != http.StatusNotFound || body["notSent"] != nil {
 		t.Fatalf("status=%d body=%v, want 404 without notSent", rec.Code, body)
 	}
+}
 
+// DESK-5254: an open-service failure that is not the timeout fails fast, before anything is
+// sent to the device. It answers 500, and marks it notSent with the stage so PDD may retry
+// or fall back; without the mark PDD must assume the erase may have executed.
+func TestEraseOpenServiceFailureIsMarkedNotSent(t *testing.T) {
+	sent := int32(0)
 	withEraseSeams(t, time.Second, okResolve,
 		func(ios.DeviceEntry) (eraseServiceConn, error) { return nil, errors.New("service refused") },
-		func(eraseServiceConn, ios.DeviceEntry) error { return nil })
-	rec, body = postErase(t, "refused")
-	if rec.Code != http.StatusInternalServerError || body["notSent"] != nil {
-		t.Fatalf("status=%d body=%v, want 500 without notSent", rec.Code, body)
+		func(eraseServiceConn, ios.DeviceEntry) error { atomic.AddInt32(&sent, 1); return nil })
+
+	rec, body := postErase(t, "open-refused")
+	if rec.Code != http.StatusInternalServerError || body["notSent"] != true || body["stage"] != stageOpenService {
+		t.Fatalf("status=%d body=%v, want 500 notSent=true stage=%s", rec.Code, body, stageOpenService)
+	}
+	// The caller matches on the bytes, so a change of spacing or field name breaks it too.
+	want := `{"error":"service refused","notSent":true,"stage":"open-service"}` + "\n"
+	if rec.Body.String() != want {
+		t.Fatalf("body=%q, want %q", rec.Body.String(), want)
+	}
+	if atomic.LoadInt32(&sent) != 0 {
+		t.Fatal("the erase was sent although the service never opened")
+	}
+}
+
+// The command line gives the same failure as a plain one: exit 1 and nothing on stdout. Its
+// notSent payload means "try again later" to the caller, which is wrong for a phone that
+// refuses the service. The failure exits the process, so it runs in a child process.
+func TestEraseCLIOpenServiceFailureIsAPlainFailure(t *testing.T) {
+	const childEnv = "GO_IOS_ERASE_CLI_OPEN_FAILURE_CHILD"
+	if os.Getenv(childEnv) == "1" {
+		eraseResolveDevice = okResolve
+		eraseOpenService = func(ios.DeviceEntry) (eraseServiceConn, error) { return nil, errors.New("service refused") }
+		eraseSend = func(eraseServiceConn, ios.DeviceEntry) error { fmt.Print("SENT"); return nil }
+		runBoundedEraseCLI("cli-open-refused", true)
+		os.Exit(0) // runBoundedEraseCLI must have exited
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestEraseCLIOpenServiceFailureIsAPlainFailure$")
+	cmd.Env = append(os.Environ(), childEnv+"=1")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Fatalf("err=%v, want exit status 1 (stdout %q, stderr %q)", err, stdout.String(), stderr.String())
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("stdout=%q, want nothing", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "failed erasing") || !strings.Contains(stderr.String(), "service refused") {
+		t.Fatalf("stderr=%q, want the reason", stderr.String())
+	}
+}
+
+// A failure of the send itself may have executed on the device: it stays a plain 500,
+// never marked notSent.
+func TestEraseSendFailureIsNotMarkedNotSent(t *testing.T) {
+	conn := &fakeServiceConn{}
+	withEraseSeams(t, time.Second, okResolve,
+		func(ios.DeviceEntry) (eraseServiceConn, error) { return conn, nil },
+		func(eraseServiceConn, ios.DeviceEntry) error { return errors.New("send failed midway") })
+
+	rec, body := postErase(t, "send-failed")
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status=%d body=%v, want 500", rec.Code, body)
+	}
+	if _, marked := body["notSent"]; marked {
+		t.Fatalf("body=%v, a send failure must not carry notSent", body)
+	}
+	if _, staged := body["stage"]; staged {
+		t.Fatalf("body=%v, a send failure must not carry a stage", body)
+	}
+	if atomic.LoadInt32(&conn.closed) != 1 {
+		t.Fatalf("closed=%d, want 1", conn.closed)
 	}
 }
 
