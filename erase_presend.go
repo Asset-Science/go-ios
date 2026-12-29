@@ -249,9 +249,9 @@ func runBoundedEraseCLI(udid string, force bool) {
 		// the two notSent cases apart: 503 is "not answering, try again later", 500 is "refused,
 		// use another way". On stdout the caller sees only the payload and reads it as the first,
 		// so a phone that refuses the service would be waited for without end. After a plain
-		// failure the caller has to assume that the erase may have run: it loses some time, but it
-		// never sends a second erase into a running one. That stays the answer here until the
-		// caller can tell the two cases apart on stdout.
+		// failure the caller assumes that the erase may have run: it watches for a shutdown before
+		// it sends another erase, and it uses no fallback. That stays the answer here until the
+		// caller can tell the two cases apart.
 		exitIfError("failed erasing", p.err)
 		return
 	}
