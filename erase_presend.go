@@ -245,6 +245,13 @@ func runBoundedEraseCLI(udid string, force bool) {
 		if p.stage == stageResolveDevice {
 			exitIfError("Device not found: "+udid, p.err)
 		}
+		// Unlike the route, no notSent payload here, on purpose. On the route the status tells
+		// the two notSent cases apart: 503 is "not answering, try again later", 500 is "refused,
+		// use another way". On stdout the caller sees only the payload and reads it as the first,
+		// so a phone that refuses the service would be waited for without end. After a plain
+		// failure the caller has to assume that the erase may have run: it loses some time, but it
+		// never sends a second erase into a running one. That stays the answer here until the
+		// caller can tell the two cases apart on stdout.
 		exitIfError("failed erasing", p.err)
 		return
 	}

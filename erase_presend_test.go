@@ -4,10 +4,15 @@ package main
 // run without usbmuxd or a device.
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -135,8 +140,44 @@ func TestEraseOpenServiceFailureIsMarkedNotSent(t *testing.T) {
 	if rec.Code != http.StatusInternalServerError || body["notSent"] != true || body["stage"] != stageOpenService {
 		t.Fatalf("status=%d body=%v, want 500 notSent=true stage=%s", rec.Code, body, stageOpenService)
 	}
+	// The caller matches on the bytes, so a change of spacing or field name breaks it too.
+	want := `{"error":"service refused","notSent":true,"stage":"open-service"}` + "\n"
+	if rec.Body.String() != want {
+		t.Fatalf("body=%q, want %q", rec.Body.String(), want)
+	}
 	if atomic.LoadInt32(&sent) != 0 {
 		t.Fatal("the erase was sent although the service never opened")
+	}
+}
+
+// The command line gives the same failure as a plain one: exit 1 and nothing on stdout. Its
+// notSent payload means "try again later" to the caller, which is wrong for a phone that
+// refuses the service. The failure exits the process, so it runs in a child process.
+func TestEraseCLIOpenServiceFailureIsAPlainFailure(t *testing.T) {
+	const childEnv = "GO_IOS_ERASE_CLI_OPEN_FAILURE_CHILD"
+	if os.Getenv(childEnv) == "1" {
+		eraseResolveDevice = okResolve
+		eraseOpenService = func(ios.DeviceEntry) (eraseServiceConn, error) { return nil, errors.New("service refused") }
+		eraseSend = func(eraseServiceConn, ios.DeviceEntry) error { fmt.Print("SENT"); return nil }
+		runBoundedEraseCLI("cli-open-refused", true)
+		os.Exit(0) // runBoundedEraseCLI must have exited
+	}
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestEraseCLIOpenServiceFailureIsAPlainFailure$")
+	cmd.Env = append(os.Environ(), childEnv+"=1")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Fatalf("err=%v, want exit status 1 (stdout %q, stderr %q)", err, stdout.String(), stderr.String())
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("stdout=%q, want nothing", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "failed erasing") || !strings.Contains(stderr.String(), "service refused") {
+		t.Fatalf("stderr=%q, want the reason", stderr.String())
 	}
 }
 
