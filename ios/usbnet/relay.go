@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/danielpaulus/go-ios/ios/golog"
@@ -86,6 +87,20 @@ type Relay struct {
 	conns map[net.Conn]struct{}
 	flows map[string]int // open flows per kind (flowTCP, flowUDP, flowDNS)
 	wg    sync.WaitGroup
+
+	// DESK-5498: names refused to this phone (nil: none) and where refusals are counted. Set by
+	// the Manager before the link runs; block is swapped when the phone is started again while
+	// shared, and each new flow reads it once.
+	udid   string
+	block  atomic.Pointer[BlockList]
+	counts *blockCounts
+}
+
+// refused counts one refusal and logs the first of each name for the phone.
+func (r *Relay) refused(name, how string) {
+	if r.counts == nil || r.counts.add(name) {
+		golog.Info("usbnet host blocked", "module", logModule, "udid", r.udid, "host", name, "how", how)
+	}
 }
 
 // NewRelay builds the stack for one link. dnsUpstream may be invalid, in which case DNS sent to
@@ -298,9 +313,21 @@ func (r *Relay) handleTCP(req *tcp.ForwarderRequest) {
 		r.endFlow(flowTCP, phone)
 		return
 	}
+	var src net.Conn = phone
+	block := r.block.Load()
+	switch {
+	case !block.hasHosts():
+	case addrOf(id.LocalAddress) == r.lease.HostAddr: // DNS over TCP to the gateway (target)
+		src = &tcpDNSGuard{Conn: phone, block: block, refused: func(name string) { r.refused(name, "dns") }}
+	default:
+		src = &sniGate{Conn: phone, block: block, refused: func(name string) {
+			r.refused(name, "tls")
+			_ = host.Close() // nothing of the phone's was forwarded; end the host side now
+		}}
+	}
 	go func() {
 		defer r.endFlow(flowTCP, phone, host)
-		pipeTCP(phone, host)
+		pipeTCP(src, host)
 	}()
 }
 
@@ -338,6 +365,16 @@ func (r *Relay) handleUDP(req *udp.ForwarderRequest) {
 	if addrOf(id.LocalAddress) == r.lease.HostAddr && id.LocalPort == 53 {
 		kind, idle = flowDNS, dnsIdleTimeout
 	}
+	block := r.block.Load()
+	if kind == flowUDP && id.LocalPort == 443 && block.BlocksQUIC() {
+		// DESK-5498: QUIC's server name can't be read; dropping it sends the phone to TCP. Counted
+		// per packet that opens a flow (a retransmitted Initial counts again), not per connection.
+		if r.counts == nil || r.counts.addQUIC() {
+			golog.Info("usbnet quic dropped", "module", logModule, "udid", r.udid)
+		}
+		_ = phone.Close()
+		return
+	}
 	if !r.beginFlow(kind, phone) {
 		_ = phone.Close()
 		return
@@ -357,7 +394,11 @@ func (r *Relay) handleUDP(req *udp.ForwarderRequest) {
 			return
 		}
 		defer r.endFlow(kind, phone, host)
-		relayUDP(phone, host, idle)
+		var hostSide net.Conn = host
+		if kind == flowDNS && block.hasHosts() {
+			hostSide = &dnsGuard{Conn: host, phone: phone, block: block, refused: func(name string) { r.refused(name, "dns") }}
+		}
+		relayUDP(phone, hostSide, idle)
 	}()
 }
 
