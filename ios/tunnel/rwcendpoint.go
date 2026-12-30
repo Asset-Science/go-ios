@@ -48,6 +48,13 @@ type Endpoint struct {
 	// wg keeps track of running goroutines.
 	wg sync.WaitGroup
 
+	// readErr is what stopped the inbound loop. Read it only after Wait.
+	readErr error
+
+	// down is set once the device connection has failed or the tunnel is being
+	// closed, so that the errors which follow are not reported as faults.
+	down atomic.Bool
+
 	// metrics counts packets/bytes and accumulates wall-time spent in each stage
 	// of the two pump loops, so we can see where the data plane spends its time
 	// (device read vs gVisor inject vs waiting for gVisor vs device write).
@@ -152,9 +159,12 @@ func (e *Endpoint) dispatchLoop(cancel context.CancelFunc) {
 		e.metrics.readNanos.Add(uint64(time.Since(readStart)))
 		if err != nil {
 			// This loop dying tears down the whole tunnel data plane (its
-			// deferred cancel also stops outboundLoop), so make the cause
-			// visible instead of failing silently.
-			golog.Error("userspace tunnel inbound dispatch loop stopped", "module", logModule, "error", err)
+			// deferred cancel also stops outboundLoop). Keep the cause for
+			// whoever waits: an explicit close and a disconnected device end
+			// up here too, so it is not an error by itself.
+			e.readErr = err
+			e.down.Store(true)
+			golog.Debug("userspace tunnel inbound dispatch loop stopped", "module", logModule, "error", err)
 			break
 		}
 
@@ -217,7 +227,13 @@ func (e *Endpoint) writePacket(pkt *stack.PacketBuffer) tcpip.Error {
 	_, err := e.rw.Write(flat)
 	e.metrics.writeNanos.Add(uint64(time.Since(writeStart)))
 	if err != nil {
-		golog.Error("userspace tunnel outbound write to device failed", "module", logModule, "error", err)
+		// A vanished device can fail a write before the read notices; the
+		// TunnelManager reports the tunnel's death if the device is still there.
+		level := golog.Warn
+		if e.down.Load() {
+			level = golog.Debug
+		}
+		level("userspace tunnel outbound write to device failed", "module", logModule, "error", err)
 		return &tcpip.ErrInvalidEndpointState{}
 	}
 	e.metrics.pktsOut.Add(1)

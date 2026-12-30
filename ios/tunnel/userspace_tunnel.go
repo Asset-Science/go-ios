@@ -190,7 +190,7 @@ func (iface *UserSpaceTUNInterface) Init(mtu uint32, connToTUNIface io.ReadWrite
 }
 
 func ConnectUserSpaceTunnelLockdown(device ios.DeviceEntry, ifacePort int) (Tunnel, error) {
-	conn, err := ios.ConnectToService(device, coreDeviceProxy)
+	conn, err := ios.ConnectToServiceWithin(device, coreDeviceProxy, tunnelReplyTimeout)
 	if err != nil {
 		return Tunnel{}, err
 	}
@@ -199,7 +199,7 @@ func ConnectUserSpaceTunnelLockdown(device ios.DeviceEntry, ifacePort int) (Tunn
 
 func connectToUserspaceTunnelLockdown(ctx context.Context, device ios.DeviceEntry, connToDevice io.ReadWriteCloser, ifacePort int) (Tunnel, error) {
 	golog.Info("connect to lockdown tunnel endpoint on device", "module", logModule, "udid", device.Properties.SerialNumber, "ifacePort", ifacePort)
-	tunnelInfo, err := exchangeCoreTunnelParameters(connToDevice)
+	tunnelInfo, err := exchangeTunnelParametersWithLimit(connToDevice)
 	if err != nil {
 		return Tunnel{}, fmt.Errorf("could not exchange tunnel parameters. %w", err)
 	}
@@ -213,11 +213,14 @@ func connectToUserspaceTunnelLockdown(ctx context.Context, device ios.DeviceEntr
 	iface := UserSpaceTUNInterface{}
 	err = iface.Init(uint32(tunnelInfo.ClientParameters.Mtu), framedConn, tunnelInfo.ClientParameters.Address, prefixLength)
 	if err != nil {
+		_ = connToDevice.Close()
 		return Tunnel{}, fmt.Errorf("could not setup tunnel interface. %w", err)
 	}
 
 	listener, err := net.Listen("tcp", fmt.Sprintf("localhost:%d", ifacePort))
 	if err != nil {
+		iface.networkStack.Close()
+		_ = connToDevice.Close()
 		return Tunnel{}, fmt.Errorf("could not setup listener. %w", err)
 	}
 
@@ -230,6 +233,8 @@ func connectToUserspaceTunnelLockdown(ctx context.Context, device ios.DeviceEntr
 		var err error
 		closeOnce.Do(func() {
 			close(statsDone)
+			// Closing the stack aborts the open client connections.
+			iface.endpoint.down.Store(true)
 			iface.networkStack.Close()
 			err = errors.Join(connToDevice.Close(), listener.Close())
 		})
@@ -248,14 +253,17 @@ func connectToUserspaceTunnelLockdown(ctx context.Context, device ios.DeviceEntr
 	// If the data plane dies on its own (e.g. a fatal read error in the inbound
 	// dispatch loop, which also stops the outbound loop), tear the tunnel down so
 	// client connections fail fast instead of hanging forever against a half-dead
-	// tunnel whose listener still accepts. Auto-recreation is the TunnelManager's
-	// job once the tunnel is gone.
+	// tunnel whose listener still accepts. A device that unplugs, reboots or is
+	// erased looks exactly like this, so it is only recorded here: the
+	// TunnelManager judges it once it knows whether the device is still connected.
+	death := &tunnelDeath{}
 	go func() {
 		iface.endpoint.Wait()
 		if explicitClose.Load() {
 			return
 		}
-		golog.Error("userspace tunnel data plane stopped unexpectedly, tearing down tunnel", "module", logModule, "udid", device.Properties.SerialNumber)
+		death.record(iface.endpoint.readErr)
+		golog.Info("userspace tunnel data plane stopped, closing the tunnel", "module", logModule, "udid", device.Properties.SerialNumber, "error", iface.endpoint.readErr)
 		_ = doClose()
 	}()
 
@@ -268,6 +276,7 @@ func connectToUserspaceTunnelLockdown(ctx context.Context, device ios.DeviceEntr
 		RsdPort: int(tunnelInfo.ServerRSDPort),
 		Udid:    device.Properties.SerialNumber,
 		closer:  closeFunc,
+		death:   death,
 	}, nil
 }
 
@@ -346,6 +355,10 @@ func handleUserspaceConn(iface UserSpaceTUNInterface, client net.Conn) {
 	golog.Info("Received connection request to device", "module", logModule, "ip", remoteAddr, "port", port)
 
 	if err := iface.TunnelRWCThroughInterface(0, remoteAddr, uint16(port), client); err != nil {
-		golog.Error("userspace tunnel connection failed", "module", logModule, "ip", remoteAddr, "port", port, "error", err)
+		level := golog.Error
+		if iface.endpoint.down.Load() {
+			level = golog.Info
+		}
+		level("userspace tunnel connection failed", "module", logModule, "ip", remoteAddr, "port", port, "error", err)
 	}
 }

@@ -3,6 +3,7 @@ package ios
 import (
 	"bytes"
 	"fmt"
+	"time"
 
 	"github.com/danielpaulus/go-ios/ios/golog"
 	plist "howett.net/plist"
@@ -99,7 +100,11 @@ func (muxConn *UsbMuxConnection) ReadPair(udid string) (PairRecord, error) {
 
 // ReadPairRecord creates a new USBMuxConnection just to read the pair record and closes it right after than.
 func ReadPairRecord(udid string) (PairRecord, error) {
-	muxConnection, err := NewUsbMuxConnectionSimple()
+	return readPairRecord(udid, time.Time{})
+}
+
+func readPairRecord(udid string, deadline time.Time) (PairRecord, error) {
+	muxConnection, err := newUsbMuxConnectionBy(deadline)
 	if err != nil {
 		return PairRecord{}, fmt.Errorf("Could not create usbmuxConnection with error %v", err)
 	}

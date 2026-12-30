@@ -2,7 +2,7 @@ package ios
 
 import (
 	"bytes"
-	"fmt"
+	"time"
 
 	"github.com/danielpaulus/go-ios/ios/golog"
 	plist "howett.net/plist"
@@ -45,7 +45,7 @@ func (lockDownConn *LockDownConnection) StartService(serviceName string) (StartS
 	}
 	response := getStartServiceResponsefromBytes(resp)
 	if response.Error != "" {
-		return StartServiceResponse{}, fmt.Errorf("Could not start service:%s with reason:'%s'. Have you mounted the Developer Image?", serviceName, response.Error)
+		return StartServiceResponse{}, ServiceError{Service: serviceName, Reason: response.Error}
 	}
 	golog.Debug("Service started on device", "module", logModule, "service", serviceName, "Port", response.Port, "Request", response.Request, "Service", response.Service, "EnableServiceSSL", response.EnableServiceSSL)
 	return response, nil
@@ -54,7 +54,11 @@ func (lockDownConn *LockDownConnection) StartService(serviceName string) (StartS
 // StartService conveniently starts a service on a device and cleans up the used UsbMuxconnection.
 // It returns the service port as a uint16 in BigEndian byte order.
 func StartService(device DeviceEntry, serviceName string) (StartServiceResponse, error) {
-	lockdown, err := ConnectLockdownWithSession(device)
+	return startService(device, serviceName, time.Time{})
+}
+
+func startService(device DeviceEntry, serviceName string, deadline time.Time) (StartServiceResponse, error) {
+	lockdown, err := connectLockdownWithSession(device, deadline)
 	if err != nil {
 		return StartServiceResponse{}, err
 	}
